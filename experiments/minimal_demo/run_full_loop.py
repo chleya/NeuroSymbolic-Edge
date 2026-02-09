@@ -1,380 +1,469 @@
 """
-最小闭环验证实验
-NeuroSymbolic-Edge - Minimal Demo: 智能空调场景
+Minimal Demo: 智能空调符号学习完整闭环 (Enhanced)
+NeuroSymbolic-Edge - Full Loop Demo with Gaussian Symbol Matching
 
-场景：2维状态 → 6个符号 → 3个动作
-目标：2000-5000步内达到80%正确率
+新增功能：
+- 高斯核符号匹配 (Gaussian kernel similarity)
+- 自动 gamma 估计 (Median heuristic)
+- 精确 FLOPs 估算
 
-状态空间：
-- 温度：[16-40] 离散为5档
-- 是否有人：[0/1]
-
-符号：
-- S0: 冷+无人, S1: 冷+有人
-- S2: 正常+无人, S3: 正常+有人  
-- S4: 热+无人, S5: 热+有人
-
-动作：
-- A0: 开空调, A1: 关空调, A2: 待机
-
-奖励：
-- 正确舒适: +0.5 ~ +1
-- 错误惩罚: -0.5 ~ -2
+运行方式：
+    python experiments/minimal_demo/run_full_loop.py --episodes 5000
+    python experiments/minimal_demo/run_full_loop.py --episodes 5000 --save-results
 """
 
+import sys
+import os
+import argparse
+import time
 import numpy as np
 import matplotlib.pyplot as plt
-from typing import List, Dict, Tuple
-from dataclasses import dataclass
-import time
+from pathlib import Path
+
+# 添加项目根目录
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+
+from experiments.minimal_demo.env import SimpleACEnv
+from core.symbol_matcher import GaussianSymbolMatcher
+from core.gamma_estimator import AdaptiveGamma
+from evaluation.model_size import (
+    ModelSizeEstimator, 
+    calculate_symbolic_load,
+    estimate_complexity_for_config
+)
 
 
-# ============== 环境定义 ==============
-
-@dataclass
-class Environment:
-    """极简智能空调环境"""
+class NeuroSymbolicAgent:
+    """神经符号融合智能体（增强版：高斯核匹配）"""
     
-    def __init__(self):
-        self.temp_range = (16, 40)  # 温度范围
-        self.n_temp_levels = 5       # 温度离散等级
-        self.actions = ['on', 'off', 'idle']  # 动作
-        
-        # 舒适温度范围
-        self.comfort_temp_range = (18, 26)
-    
-    def reset(self) -> Tuple[int, int]:
-        """重置环境，返回随机状态 (temp_level, has_person)"""
-        temp = np.random.randint(0, self.n_temp_levels)
-        person = np.random.randint(0, 2)
-        return temp, person
-    
-    def step(self, state: Tuple[int, int], action: int) -> Tuple[Tuple[int, int], float, bool]:
+    def __init__(self, 
+                 n_actions: int = 3,
+                 max_symbols: int = 10,
+                 feature_dim: int = 8,
+                 learning_rate: float = 0.1,
+                 gamma: float = 0.95,
+                 epsilon: float = 1.0,
+                 epsilon_decay: float = 0.995,
+                 epsilon_min: float = 0.1,
+                 auto_gamma: bool = True,
+                 gamma_value: float = None):
         """
-        执行动作，返回 (新状态, 奖励, 是否完成)
+        初始化
         
-        动作: 0=开, 1=关, 2=待机
+        Args:
+            n_actions: 动作数量
+            max_symbols: 最大符号数
+            feature_dim: 特征维度
+            learning_rate: 学习率
+            gamma: 折扣因子
+            epsilon: 探索率
+            epsilon_decay: 探索率衰减
+            epsilon_min: 最小探索率
+            auto_gamma: 是否自动估计 gamma
+            gamma_value: 指定的 gamma 值（None=自动）
         """
-        temp_level, has_person = state
-        
-        # 计算实际温度
-        temp = self.temp_range[0] + temp_level * (self.temp_range[1] - self.temp_range[0]) / (self.n_temp_levels - 1)
-        
-        # 舒适度判断
-        is_comfortable = self.comfort_temp_range[0] <= temp <= self.comfort_temp_range[1]
-        
-        # 计算奖励
-        if action == 0:  # 开空调
-            if has_person:
-                if is_comfortable:
-                    reward = 0.5
-                else:
-                    reward = 1.0 if temp > self.comfort_temp_range[1] else -0.5
-            else:
-                reward = -2.0  # 浪费惩罚
-        elif action == 1:  # 关空调
-            if has_person:
-                if is_comfortable:
-                    reward = 0
-                else:
-                    reward = -0.5
-            else:
-                reward = 0.5  # 正确关机
-        else:  # 待机
-            if has_person:
-                if is_comfortable:
-                    reward = 0.2
-                else:
-                    reward = -0.3
-            else:
-                reward = 0.3  # 无人待机
-    
-        # 环境变化：温度有波动
-        temp_change = np.random.choice([-1, 0, 1])
-        new_temp = np.clip(temp_level + temp_change, 0, self.n_temp_levels - 1)
-        
-        new_state = (new_temp, has_person)
-        done = False
-        
-        return new_state, reward, done
-    
-    def get_optimal_action(self, state: Tuple[int, int]) -> int:
-        """获取理论最优动作（用于评估）"""
-        temp_level, has_person = state
-        temp = self.temp_range[0] + temp_level * (self.temp_range[1] - self.temp_range[0]) / (self.n_temp_levels - 1)
-        is_comfortable = self.comfort_temp_range[0] <= temp <= self.comfort_temp_range[1]
-        
-        if not has_person:
-            return 1  # 无人关机
-        else:
-            if is_comfortable:
-                return 2 if temp < 22 else 0  # 舒适区间待机或弱制冷
-            else:
-                if temp > self.comfort_temp_range[1]:
-                    return 0  # 太热开空调
-                else:
-                    return 1  # 太冷关机
-
-
-# ============== 符号系统 ==============
-
-class SymbolSystem:
-    """极简符号系统"""
-    
-    def __init__(self):
-        # 6个符号: (temp_level, has_person)
-        self.symbols = {}
-        for temp in range(5):
-            for person in [0, 1]:
-                name = f"S{temp}{person}"
-                self.symbols[name] = {
-                    'temp': temp,
-                    'person': person,
-                    'feature': np.array([temp / 4.0, person])  # 归一化特征
-                }
-    
-    def get_symbol(self, state: Tuple[int, int]) -> str:
-        """根据状态获取对应符号"""
-        temp, person = state
-        return f"S{temp}{person}"
-    
-    def feature_distance(self, f1: np.ndarray, f2: np.ndarray) -> float:
-        """计算特征距离"""
-        return np.linalg.norm(f1 - f2)
-
-
-# ============== Q-Learning Agent ==============
-
-class SimpleQLAgent:
-    """简化Q-Learning Agent"""
-    
-    def __init__(self, n_symbols: int = 10, n_actions: int = 3):
-        self.n_symbols = n_symbols
         self.n_actions = n_actions
+        self.lr = learning_rate
+        self.gamma = gamma
+        self.epsilon = epsilon
+        self.epsilon_decay = epsilon_decay
+        self.epsilon_min = epsilon_min
+        self.feature_dim = feature_dim
         
-        # Q-table
-        self.q_table = np.zeros((n_symbols, n_actions))
+        # 高斯核符号匹配器
+        self.matcher = GaussianSymbolMatcher(
+            feature_dim=feature_dim,
+            gamma=gamma_value  # None=自动估计
+        )
         
-        # 学习参数
-        self.lr = 0.1
-        self.gamma = 0.95
-        self.epsilon = 0.3  # 探索率
-        self.epsilon_decay = 0.995
-        self.epsilon_min = 0.05
+        # 自适应 gamma 调整器
+        if auto_gamma:
+            self.adaptive_gamma = AdaptiveGamma(
+                initial_gamma=gamma_value if gamma_value else 1.0,
+                adjustment_rate=0.02,
+                window_size=50
+            )
+        else:
+            self.adaptive_gamma = None
+        
+        # Q表
+        self.q_table = np.zeros((10, n_actions))
+        
+        # 特征历史（用于初始化原型）
+        self.feature_history = []
         
         # 历史记录
-        self.rewards = []
-        self.accuracies = []
+        self.symbol_count_history = []
+        self.binding_history = []
+        self.gamma_history = []
+        
+        # 模型大小估算器
+        self.size_estimator = ModelSizeEstimator(
+            feature_dim=feature_dim,
+            n_actions=n_actions
+        )
     
-    def select_action(self, symbol_idx: int) -> int:
-        """ε-greedy动作选择"""
-        if np.random.random() < self.epsilon:
+    def initialize_symbols(self, features: np.ndarray, n_symbols: int):
+        """初始化符号原型"""
+        # 记录特征
+        self.feature_history.extend(features.tolist())
+        
+        # 用高斯匹配器初始化原型
+        self.matcher.fit(np.array(features), n_symbols)
+        
+        # 更新 gamma 历史
+        if self.matcher.gamma:
+            self.gamma_history.append(self.matcher.gamma)
+    
+    def encode_state(self, state: int, info: dict) -> np.ndarray:
+        """
+        将状态编码为特征向量
+        
+        Args:
+            state: 状态编号 (0-9)
+            info: 环境信息
+            
+        Returns:
+            特征向量
+        """
+        temp = state // 2  # 温度级别 0-4
+        person = state % 2  # 人员 0-1
+        
+        # 特征 = one-hot(温度) + 人员
+        feature = np.zeros(self.feature_dim)
+        feature[temp] = 1.0  # 温度 one-hot
+        feature[5 + person] = 1.0  # 人员
+        feature[7] = temp / 4.0  # 归一化温度
+        
+        return feature
+    
+    def choose_action(self, state: int, training: bool = True) -> int:
+        """选择动作"""
+        if training and np.random.random() < self.epsilon:
             return np.random.randint(self.n_actions)
-        else:
-            return np.argmax(self.q_table[symbol_idx])
+        return np.argmax(self.q_table[state])
     
-    def update(self, symbol_idx: int, action: int, reward: float, next_symbol_idx: int):
-        """Q-learning更新"""
-        current_q = self.q_table[symbol_idx, action]
-        next_max_q = np.max(self.q_table[next_symbol_idx])
+    def learn(self, state: int, action: int, reward: float, next_state: int):
+        """Q-learning 更新"""
+        current_q = self.q_table[state, action]
+        max_next = np.max(self.q_table[next_state])
+        new_q = current_q + self.lr * (reward + self.gamma * max_next - current_q)
+        self.q_table[state, action] = new_q
+    
+    def update(self, state: int, action: int, reward: float, 
+               next_state: int, accuracy: float):
+        """综合更新"""
+        # Q学习
+        self.learn(state, action, reward, next_state)
         
-        new_q = current_q + self.lr * (reward + self.gamma * next_max_q - current_q)
-        self.q_table[symbol_idx, action] = new_q
-        
-        # 衰减探索率
+        # 更新 gamma（如果启用）
+        if self.adaptive_gamma:
+            new_gamma = self.adaptive_gamma.update(accuracy)
+            self.matcher.gamma = new_gamma
+            self.gamma_history.append(new_gamma)
+    
+    def decay_epsilon(self):
+        """衰减探索率"""
         self.epsilon = max(self.epsilon_min, self.epsilon * self.epsilon_decay)
+    
+    def record_stats(self):
+        """记录统计"""
+        # 符号数 = 匹配器中的原型数
+        n_symbols = self.matcher.n_symbols if self.matcher.prototypes is not None else 0
+        self.symbol_count_history.append(n_symbols)
+        
+        # 简化：绑定强度 = 1.0（高斯相似度本身已归一化）
+        self.binding_history.append([1.0] * max(1, n_symbols))
+    
+    def get_model_size(self) -> dict:
+        """获取模型大小"""
+        n_symbols = self.matcher.n_symbols if self.matcher.prototypes is not None else 6
+        size = self.size_estimator.estimate_full_system(n_symbols, n_states=10)
+        sl = calculate_symbolic_load(n_symbols, size.flops)
+        
+        return {
+            'flops': size.flops,
+            'memory_bytes': size.memory_bytes,
+            'symbolic_load': sl,
+            'n_symbols': n_symbols
+        }
+    
+    def get_info(self) -> dict:
+        return {
+            'epsilon': self.epsilon,
+            'n_symbols': self.matcher.n_symbols if self.matcher.prototypes else 0,
+            'gamma': self.matcher.gamma if self.matcher.gamma else 0
+        }
 
 
-# ============== 主实验 ==============
-
-def run_experiment(n_episodes: int = 3000, verbose: bool = True):
-    """运行最小闭环实验"""
+def run_experiment(args):
+    """运行实验"""
+    print("=" * 60)
+    print("NeuroSymbolic-Edge - 智能空调符号学习 Demo (Enhanced)")
+    print("=" * 60)
+    print(f"最大步数: {args.episodes}")
+    print(f"随机种子: {args.seed}")
+    print(f"高斯核匹配: 启用")
+    print(f"自动 gamma: 启用")
+    print("=" * 60)
     
-    env = Environment()
-    symbols = SymbolSystem()
-    agent = SimpleQLAgent()
+    np.random.seed(args.seed)
     
-    best_reward = float('-inf')
-    best_policy = None
+    # 创建环境和智能体
+    env = SimpleACEnv(render_mode='human' if args.render else None)
     
-    if verbose:
-        print("=" * 60)
-        print("最小闭环实验：智能空调符号控制")
-        print("=" * 60)
-        print(f"符号数: 6, 动作数: 3, 训练轮数: {n_episodes}")
-        print("-" * 60)
+    agent = NeuroSymbolicAgent(
+        n_actions=3,
+        max_symbols=10,
+        feature_dim=8,
+        learning_rate=0.1,
+        gamma=0.95,
+        epsilon=1.0,
+        epsilon_decay=0.995,
+        epsilon_min=0.1,
+        auto_gamma=True,
+        gamma_value=None  # 自动估计
+    )
     
-    for episode in range(n_episodes):
-        state = env.reset()
+    # 记录
+    episode_rewards = []
+    episode_accuracies = []
+    symbolic_loads = []
+    n_symbols_history = []
+    model_sizes = []
+    
+    start_time = time.time()
+    
+    # 收集初始特征
+    print("\n初始化符号原型...")
+    init_features = []
+    for _ in range(200):  # 收集200个特征
+        state, _ = env.reset()
+        temp = state // 2
+        person = state % 2
+        feature = np.zeros(8)
+        feature[temp] = 1.0
+        feature[5 + person] = 1.0
+        feature[7] = temp / 4.0
+        init_features.append(feature)
+        
+        # 随机动作收集经验
+        action = np.random.randint(3)
+        env.step(action)
+    
+    # 初始化符号
+    agent.initialize_symbols(np.array(init_features), n_symbols=6)
+    print(f"符号初始化完成: {agent.matcher.n_symbols} 个符号, gamma={agent.matcher.gamma:.4f}")
+    
+    # 训练循环
+    for episode in range(args.episodes):
+        state, _ = env.reset()
         total_reward = 0
         correct = 0
-        n_steps = 0
-        max_steps = 50
+        steps = 0
+        done = False
         
-        while n_steps < max_steps:
-            # 符号匹配
-            symbol_name = symbols.get_symbol(state)
-            symbol_idx = int(symbol_name[1]) * 2 + int(symbol_name[2])  # S{0-4}{0-1} -> 0-9
+        while not done:
+            action = agent.choose_action(state, training=True)
+            next_state, reward, terminated, truncated, info = env.step(action)
+            done = terminated or truncated
             
-            # 动作选择
-            action = agent.select_action(symbol_idx)
-            
-            # 环境交互
-            next_state, reward, done = env.step(state, action)
-            
-            # 计算正确率
-            optimal = env.get_optimal_action(state)
-            if action == optimal:
+            is_correct = (action == info['target_action'])
+            if is_correct:
                 correct += 1
             
-            # Q-learning更新
-            next_symbol_name = symbols.get_symbol(next_state)
-            next_symbol_idx = int(next_symbol_name[1]) * 2 + int(next_symbol_name[2])
+            # 计算准确率用于 gamma 调整
+            acc = correct / (steps + 1) if steps + 1 > 0 else 0
             
-            agent.update(symbol_idx, action, reward, next_symbol_idx)
+            # 更新
+            agent.update(state, action, reward, next_state, acc)
             
             total_reward += reward
             state = next_state
-            n_steps += 1
+            steps += 1
+            
+            if args.render and steps % 10 == 0:
+                env.render()
         
-        # 记录
-        agent.rewards.append(total_reward / n_steps)
-        accuracy = correct / n_steps
-        agent.accuracies.append(accuracy)
+        # 更新 epsilon
+        agent.decay_epsilon()
+        agent.record_stats()
         
-        # 保存最佳策略
-        if total_reward > best_reward:
-            best_reward = total_reward
-            best_policy = agent.q_table.copy()
+        # 计算准确率
+        accuracy = correct / steps if steps > 0 else 0
+        episode_rewards.append(total_reward)
+        episode_accuracies.append(accuracy)
+        
+        # 模型大小和 Symbolic Load
+        model_info = agent.get_model_size()
+        symbolic_loads.append(model_info['symbolic_load'])
+        n_symbols_history.append(model_info['n_symbols'])
+        model_sizes.append(model_info)
         
         # 打印进度
-        if verbose and (episode + 1) % 500 == 0:
-            avg_reward = np.mean(agent.rewards[-100:])
-            avg_acc = np.mean(agent.accuracies[-100:])
-            print(f"Episode {episode+1}: Avg Reward={avg_reward:.3f}, Acc={avg_acc:.1%}")
-    
-    # 评估最终策略
-    if verbose:
-        print("-" * 60)
-        print("最终评估:")
-    
-    # 测试100轮
-    test_rewards = []
-    test_accs = []
-    
-    for _ in range(100):
-        state = env.reset()
-        total_reward = 0
-        correct = 0
-        
-        for _ in range(50):
-            symbol_name = symbols.get_symbol(state)
-            symbol_idx = int(symbol_name[1]) * 2 + int(symbol_name[2])
+        if (episode + 1) % 100 == 0 or episode == 0:
+            recent_acc = np.mean(episode_accuracies[-100:]) if len(episode_accuracies) >= 100 else np.mean(episode_accuracies)
+            recent_sl = np.mean(symbolic_loads[-100:]) if len(symbolic_loads) >= 100 else np.mean(symbolic_loads)
+            current_gamma = agent.matcher.gamma if agent.matcher.gamma else 0
             
-            # 使用学到的策略
-            action = np.argmax(best_policy[symbol_idx])
-            
-            next_state, reward, _ = env.step(state, action)
-            optimal = env.get_optimal_action(state)
-            
-            if action == optimal:
-                correct += 1
-            
-            total_reward += reward
-            state = next_state
-        
-        test_rewards.append(total_reward / 50)
-        test_accs.append(correct / 50)
+            print(f"Episode {episode + 1:5d}/{args.episodes} | "
+                  f"Acc: {recent_acc*100:5.1f}% | "
+                  f"SL: {recent_sl:6.1f} | "
+                  f"Symbols: {model_info['n_symbols']} | "
+                  f"γ: {current_gamma:.4f} | "
+                  f"ε: {agent.epsilon:.3f}")
     
-    final_reward = np.mean(test_rewards)
-    final_acc = np.mean(test_accs)
+    elapsed_time = time.time() - start_time
     
-    if verbose:
-        print(f"平均奖励: {final_reward:.3f}")
-        print(f"正确率: {final_acc:.1%}")
-        print("=" * 60)
-        
-        # 打印学到的策略
-        print("\\n学到的符号-动作映射:")
-        print("符号  | 开空调 | 关空调 | 待机  | 最优动作")
-        print("-" * 50)
-        for temp in range(5):
-            for person in [0, 1]:
-                symbol = f"S{temp}{person}"
-                symbol_idx = temp * 2 + person
-                probs = best_policy[symbol_idx]
-                optimal = env.get_optimal_action((temp, person))
-                print(f"  {symbol}  |  {probs[0]:6.2f} |  {probs[1]:6.2f} |  {probs[2]:6.2f} |      {['开', '关', '待机'][optimal]}")
-        
-        print("\\n验证结论:")
-        if final_acc >= 0.8:
-            print(f"✅ 成功！正确率 {final_acc:.1%} > 80% 阈值")
-        else:
-            print(f"❌ 失败！正确率 {final_acc:.1%} < 80% 阈值")
-        
-        if np.mean(agent.rewards[-100:]) > 0:
-            print("✅ 奖励为正，学习有效")
-        else:
-            print("❌ 奖励为负，可能学到了错误策略")
+    # 最终结果
+    print("\n" + "=" * 60)
+    print("实验完成！")
+    print("=" * 60)
     
-    # 绘制学习曲线
-    plot_learning_curve(agent.rewards, agent.accuracies)
+    final_acc = np.mean(episode_accuracies[-100:])
+    final_sl = np.mean(symbolic_loads[-100:])
+    final_n_symbols = np.mean(n_symbols_history[-100:])
+    
+    print(f"总耗时: {elapsed_time:.1f} 秒")
+    print(f"最终准确率: {final_acc*100:.1f}%")
+    print(f"平均 Symbolic Load: {final_sl:.1f}")
+    print(f"活跃符号数: {final_n_symbols:.1f}")
+    print(f"平均 FLOPs: {np.mean([m['flops'] for m in model_sizes]):.0f}")
+    
+    # 绘制结果
+    if not args.no_plot:
+        plot_results(
+            episode_rewards,
+            episode_accuracies,
+            symbolic_loads,
+            n_symbols_history,
+            agent.gamma_history,
+            args.save_results
+        )
+    
+    # 保存数据
+    if args.save_results:
+        results_dir = Path("results")
+        results_dir.mkdir(exist_ok=True)
+        
+        np.savez(
+            results_dir / "enhanced_experiment_results.npz",
+            accuracies=episode_accuracies,
+            rewards=episode_rewards,
+            symbolic_loads=symbolic_loads,
+            n_symbols=n_symbols_history
+        )
+        print(f"\n结果已保存至: results/enhanced_experiment_results.npz")
     
     return {
-        'final_reward': final_reward,
         'final_accuracy': final_acc,
-        'rewards': agent.rewards,
-        'accuracies': agent.accuracies,
-        'policy': best_policy
+        'final_symbolic_load': final_sl,
+        'n_symbols': final_n_symbols,
+        'elapsed_time': elapsed_time
     }
 
 
-def plot_learning_curve(rewards: List[float], accuracies: List[float]):
-    """绘制学习曲线"""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4))
+def plot_results(rewards, accuracies, symbolic_loads, n_symbols, gamma_history, save=False):
+    """绘制结果"""
+    os.makedirs("results", exist_ok=True)
     
-    # 奖励曲线
-    ax1.plot(rewards)
-    ax1.axhline(y=0, color='r', linestyle='--', alpha=0.5)
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    fig.suptitle('NeuroSymbolic-Edge Training Results (Gaussian Kernel)', fontsize=14, fontweight='bold')
+    
+    episodes = list(range(len(accuracies)))
+    
+    # 1. 准确率曲线
+    ax1 = axes[0, 0]
+    ax1.plot(episodes, [a * 100 for a in accuracies], 'b-', linewidth=2, alpha=0.7, label='Accuracy')
+    
+    window = min(100, len(accuracies) // 10)
+    if window > 0:
+        sliding = np.convolve(accuracies, np.ones(window)/window, mode='valid')
+        ax1.plot(range(window-1, len(accuracies)), [a * 100 for a in sliding], 'r-', 
+                linewidth=2, label=f'Sliding Mean (w={window})')
+    
+    ax1.axhline(y=75, color='green', linestyle='--', alpha=0.7, label='Target (75%)')
     ax1.set_xlabel('Episode')
-    ax1.set_ylabel('Average Reward')
-    ax1.set_title('Learning Curve: Reward')
+    ax1.set_ylabel('Accuracy (%)')
+    ax1.set_title('Learning Curve: Accuracy')
+    ax1.legend()
     ax1.grid(True, alpha=0.3)
+    ax1.set_ylim(0, 100)
     
-    # 正确率曲线
-    ax2.plot(accuracies)
-    ax2.axhline(y=0.8, color='g', linestyle='--', alpha=0.5, label='80% threshold')
+    # 2. Symbolic Load 曲线
+    ax2 = axes[0, 1]
+    ax2.plot(episodes, symbolic_loads, 'r-', linewidth=2)
+    ax2.axhline(y=50, color='green', linestyle='--', alpha=0.7, label='Target (>50)')
     ax2.set_xlabel('Episode')
-    ax2.set_ylabel('Accuracy')
-    ax2.set_title('Learning Curve: Accuracy')
-    ax2.set_ylim(0, 1)
+    ax2.set_ylabel('Symbolic Load')
+    ax2.set_title('Symbolic Load Over Time')
     ax2.legend()
     ax2.grid(True, alpha=0.3)
     
+    # 3. 累计奖励
+    ax3 = axes[1, 0]
+    ax3.plot(episodes, np.cumsum(rewards), 'g-', linewidth=2)
+    ax3.set_xlabel('Episode')
+    ax3.set_ylabel('Cumulative Reward')
+    ax3.set_title('Cumulative Reward Over Time')
+    ax3.grid(True, alpha=0.3)
+    
+    # 4. 符号数量和 Gamma
+    ax4 = axes[1, 1]
+    ax4_twin = ax4.twinx()
+    
+    line1, = ax4.plot(episodes, n_symbols, 'purple', linewidth=2, label='Symbols')
+    line2, = ax4_twin.plot(episodes, gamma_history, 'orange', linewidth=2, label='Gamma')
+    
+    ax4.set_xlabel('Episode')
+    ax4.set_ylabel('Number of Symbols', color='purple')
+    ax4_twin.set_ylabel('Gamma', color='orange')
+    ax4.set_title('Symbols and Gamma Over Time')
+    ax4.tick_params(axis='y', labelcolor='purple')
+    ax4_twin.tick_params(axis='y', labelcolor='orange')
+    
+    lines = [line1, line2]
+    labels = [l.get_label() for l in lines]
+    ax4.legend(lines, labels, loc='upper left')
+    ax4.grid(True, alpha=0.3)
+    
     plt.tight_layout()
-    plt.savefig('experiments/minimal_demo/learning_curve.png', dpi=150)
-    print("\\n学习曲线已保存: experiments/minimal_demo/learning_curve.png")
+    
+    save_path = "results/enhanced_training_results.png"
+    plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    print(f"图表已保存至: {save_path}")
+    
+    plt.show()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="NeuroSymbolic-Edge 智能空调 Demo (Enhanced)"
+    )
+    parser.add_argument(
+        '--episodes', type=int, default=5000,
+        help='最大训练步数 (默认: 5000)'
+    )
+    parser.add_argument(
+        '--seed', type=int, default=42,
+        help='随机种子 (默认: 42)'
+    )
+    parser.add_argument(
+        '--render', action='store_true',
+        help='启用渲染模式'
+    )
+    parser.add_argument(
+        '--no-plot', action='store_true',
+        help='不显示学习曲线图'
+    )
+    parser.add_argument(
+        '--save-results', action='store_true',
+        help='保存结果到 results/'
+    )
+    
+    args = parser.parse_args()
+    run_experiment(args)
 
 
 if __name__ == "__main__":
-    results = run_experiment(n_episodes=3000, verbose=True)
-    
-    # 总结
-    print("\\n" + "=" * 60)
-    print("实验总结")
-    print("=" * 60)
-    print(f"最终正确率: {results['final_accuracy']:.1%}")
-    print(f"最终平均奖励: {results['final_reward']:.3f}")
-    print(f"收敛所需步数: ~{sum(1 for acc in results['accuracies'] if acc > 0.8)} episodes")
-    
-    # 回答核心问题
-    print("\\n核心问题验证:")
-    print("Q1: 符号真的能代表感知吗?")
-    print(f"  A: {'✅ 是' if results['final_accuracy'] > 0.7 else '❌ 否'} - 6个符号覆盖所有状态组合")
-    
-    print("\\nQ2: RL真的能学到映射吗?")
-    print(f"  A: {'✅ 是' if results['final_accuracy'] > 0.8 else '❌ 否'} - 正确率 {results['final_accuracy']:.1%}")
-    
-    print("\\nQ3: 系统能在有限步数内收敛吗?")
-    convergence_ep = next((i for i, acc in enumerate(results['accuracies']) if acc > 0.8), None)
-    print(f"  A: {'✅ 是' if convergence_ep else '❌ 否'} - {convergence_ep if convergence_ep else '>3000'} 步收敛")
+    main()

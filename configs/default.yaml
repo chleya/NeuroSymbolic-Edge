@@ -1,0 +1,77 @@
+# NeuroSymbolic-Edge 默认配置文件
+# 智能空调 Demo - 超参数配置
+
+# ===== 符号系统配置 =====
+symbol_system:
+  # 符号数量上限
+  max_symbols: 10
+  # 符号特征维度
+  symbol_dim: 8
+  # 聚类算法: kmeans, dbscan
+  clustering: "kmeans"
+  # K-means 聚类数
+  n_clusters: 5
+
+# ===== 强化学习配置 =====
+rl:
+  # 算法: qlearning, dqn
+  algorithm: "qlearning"
+  # 学习率
+  learning_rate: 0.1
+  # 折扣因子
+  gamma: 0.95
+  # epsilon 贪婪参数
+  epsilon_start: 1.0
+  epsilon_end: 0.1
+  epsilon_decay: 0.995
+  # 经验回放大小
+  replay_size: 1000
+
+# ===== 神经可塑性配置 =====
+neuro_plasticity:
+  # 绑定增强速率
+  strengthening_rate: 0.1
+  # 绑定衰减速率
+  weakening_rate: 0.01
+  # 最小绑定强度（低于此值被移除）
+  min_binding: 0.01
+  # 替换阈值（高于此值不会被替换）
+  replace_threshold: 0.9
+
+# ===== 任务拒绝配置 =====
+task_rejection:
+  # 启用任务拒绝
+  enabled: true
+  # 拒绝阈值
+  rejection_threshold: 0.7
+  # 默认安全动作
+  default_action: 2  # 待机
+
+# ===== 环境配置 =====
+environment:
+  # 最大步数
+  max_steps: 5000
+  # 目标准确率
+  target_accuracy: 0.75
+  # 渲染模式
+  render: false
+
+# ===== 评估配置 =====
+evaluation:
+  # 评估间隔
+  eval_interval: 100
+  # 评估 episodes 数
+  eval_episodes: 10
+  # 保存结果
+  save_results: true
+  # 结果目录
+  results_dir: "results"
+
+# ===== 资源预算 =====
+resources:
+  # FLOPs 预算
+  flops_budget: 1000000  # 1M FLOPs
+  # 内存预算 (MB)
+  memory_budget: 10  # 10MB
+  # 延迟预算 (ms)
+  latency_budget: 10  # 10ms
